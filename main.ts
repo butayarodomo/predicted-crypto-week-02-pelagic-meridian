@@ -1,8 +1,8 @@
 // Offline sandbox entrypoint for predicted-crypto-week-02 (program/v1, Node 22+, stdlib only).
-// Validates PREDICTED.json offline and copies it from /bot to /output/PREDICTED.json with mode 0644.
-// Live trading runs externally via src/engine/bot.ts; this entrypoint never touches the network or secrets.
+// Validates PREDICTED.json offline and writes it to /output/PREDICTED.json with mode 0644.
+// Never chmods /output itself (it is a root-owned mount point in the grader sandbox).
 
-import { chmodSync, copyFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { validatePredictedJson } from './src/execution/bind.ts';
 
@@ -18,9 +18,8 @@ try {
     console.error(`PREDICTED.json validation failed: ${check.errors.join('; ')}`);
     process.exit(1);
   }
-  mkdirSync(OUTPUT_DIR, { recursive: true, mode: 0o755 });
-  chmodSync(OUTPUT_DIR, 0o755);
-  copyFileSync(srcPath, dstPath);
+  mkdirSync(OUTPUT_DIR, { recursive: true });
+  writeFileSync(dstPath, raw, { encoding: 'utf8', mode: 0o644 });
   chmodSync(dstPath, 0o644);
 } catch (err) {
   console.error(`PREDICTED.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
