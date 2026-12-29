@@ -97,8 +97,9 @@ export class TradingBot {
     this.state.lastEquity = equity;
     this.state.lastCash = cash;
     this.state.lastBuyingPower = buyingPower;
-    this.state.lastGrossExposure =
-      Math.abs(Number(account.long_market_value || 0)) + Math.abs(Number(account.short_market_value || 0));
+    // Track true gross market exposure from live positions (account.long/short_market_value can lag/scale differently)
+    const liveGross = positions.reduce((a, p) => a + Math.abs(Number(p.market_value || 0)), 0);
+    this.state.lastGrossExposure = liveGross > 0 ? liveGross : Math.abs(Number(account.long_market_value || 0)) + Math.abs(Number(account.short_market_value || 0));
 
     // Reconcile tracked positions metadata with live API positions (never assume flat after restart)
     const liveSymbols = new Set<string>();
@@ -420,9 +421,12 @@ export class TradingBot {
 
     // Enforce low-turnover 36h rebalance cadence:
     // Deploy immediately when flat (startup / post-lock new UTC day), otherwise wait until rebalance interval elapses.
+    // Also permit one-time utilization top-up if gross exposure is far below target (>25% deficit) while unthrottled.
     const rebalanceIntervalMs = this.cfg.risk.minHoldMinutes * 60_000;
     const isFlat = posBySymbol.size === 0;
-    const rebalanceDue = isFlat || now - (this.state.lastRebalanceMs || 0) >= rebalanceIntervalMs || regime.kind === 'SHOCK';
+    const actualGrossPct = acct.equity > 0 ? (acct.positions.reduce((a, p) => a + Math.abs(Number(p.market_value || 0)), 0)) / acct.equity : 0;
+    const needTopUp = !isFlat && risk.riskScale >= 0.99 && actualGrossPct < 0.65 && acct.positions.length < this.cfg.capital.maxOpenPositions + 2 && (now - (this.state.lastRebalanceMs || 0)) >= 120_000;
+    const rebalanceDue = isFlat || needTopUp || now - (this.state.lastRebalanceMs || 0) >= rebalanceIntervalMs || regime.kind === 'SHOCK';
 
     if (!rebalanceDue) {
       const elig = buildEligibilityReport(this.state, this.cfg);

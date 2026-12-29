@@ -126,7 +126,62 @@ export function buildPortfolioPlan(input: AllocatorInput): PortfolioPlan {
     return out;
   };
 
-  const targets = [...buildLeg(selectedLongs, 'long'), ...buildLeg(selectedShorts, 'short')];
+  // Deep-book full-capital allocation: prefer top reversion longs & shorts, falling back across the
+  // eligible universe when thin-book coins are volume-capped so we reach ~85-96% beta-balanced utilization.
+  const longPool = eligible.slice(0, Math.min(kPerSide + 2, Math.ceil(eligible.length / 2) + 1));
+  const usedInLong = new Set(longPool.slice(0, kPerSide).map((s) => s.coin));
+  const shortPool = eligible
+    .filter((s) => !usedInLong.has(s.coin))
+    .reverse()
+    .slice(0, Math.min(kPerSide + 2, eligible.length));
+  void selectedLongs;
+  void selectedShorts;
+
+  const pickedCoins = new Set<string>();
+  const fillLegWithFallback = (pool: StrategySignal[], legTargetW: number, side: 'long' | 'short', maxSlots: number): TargetAllocation[] => {
+    const out: TargetAllocation[] = [];
+    let remaining = legTargetW;
+    const hardSlotCap = Math.min(5, maxSlots + 2);
+    for (let idx = 0; idx < pool.length; idx++) {
+      if (out.length >= hardSlotCap || remaining < cfg.capital.minOrderNotionalUsd / equity) break;
+      const s = pool[idx];
+      if (pickedCoins.has(s.coin)) continue;
+      const snap = snapshots.get(s.coin);
+      if (!snap) continue;
+      const instType: 'spot' | 'perp' = side === 'short' ? 'perp' : s.preferredType === 'spot' && snap.spot ? 'spot' : 'perp';
+      const ticker = instType === 'spot' ? snap.spot : snap.perp;
+      if (!ticker || ticker.price <= 0) continue;
+      const relevantBook = instType === 'perp' ? ticker.totalShownBookUsd : ticker.topBookUsd;
+      const volCapW = (Math.max(ticker.lastMinuteVolumeUsd, relevantBook) * cfg.capital.volumeCapShare) / equity;
+      const slotsLeft = Math.max(1, maxSlots - out.length);
+      const desiredW = Math.min(cfg.capital.maxSinglePositionPct * riskScale, remaining / slotsLeft);
+      const finalW = volCapW > 0 ? Math.min(desiredW, volCapW) : desiredW;
+      if (finalW * equity < cfg.capital.minOrderNotionalUsd) continue;
+      pickedCoins.add(s.coin);
+      out.push({
+        coin: s.coin,
+        symbol: instType === 'spot' ? snap.spot!.symbol : snap.perp!.symbol,
+        venue: instType === 'spot' ? 'KRAKEN' : 'HYPERLIQUID',
+        instrumentType: instType,
+        side,
+        targetWeight: finalW,
+        targetNotionalUsd: equity * finalW,
+        estimatedPrice: ticker.price,
+        riskUsd: equity * finalW * cfg.risk.hardStopLossPct,
+        signalScore: s.compositeScore,
+        reasons: s.reasons.length > 0 ? s.reasons : [side === 'long' ? 'cs12h_long_leg' : 'cs12h_short_leg'],
+      });
+      remaining -= finalW;
+      if (out.length >= maxSlots && remaining < 0.08) break;
+    }
+    return out;
+  };
+
+  void buildLeg;
+  const targets = [
+    ...fillLegWithFallback(longPool, effectiveGross * 0.5, 'long', kPerSide),
+    ...fillLegWithFallback(shortPool, effectiveGross * 0.5, 'short', kPerSide),
+  ];
   let totalW = targets.reduce((a, t) => a + t.targetWeight, 0);
   if (totalW > cfg.capital.maxGrossExposure) {
     const scale = cfg.capital.maxGrossExposure / totalW;
