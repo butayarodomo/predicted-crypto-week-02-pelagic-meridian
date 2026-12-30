@@ -1,72 +1,47 @@
-# Strategy & Quantitative Research — Pelagic Meridian Crypto
+# Strategy Specification — Pelagic Meridian Crypto v2
 
-## 1. Objective Alignment (`MPPM(gamma=10)`)
+## 1. Objective & Venue Economics
+- **Primary Metric**: Annualized `MPPM(gamma=10)` across UTC calendar-day splits (`365` periods/year).
+- **Penalty Geometry**: `gamma=10` heavily penalizes deep negative daily splits; consistent positive days capped by a profit ratchet outperform high-variance directional bets.
+- **Venue Constraints (`predicted.gg`)**:
+  - 11 tradable Hyperliquid perpetuals (`ZEC`, `NEAR`, `HYPE`, `SOL`, `BTC`, `ETH`, `AAVE`, `ADA`, `DOGE`, `XRP`, `UNI`).
+  - Max `25%` of equity per open/add order (enforced strictly at `22%` by `SliceExecutor`).
+  - Max `5x` leverage (combined portfolio capped at `2.30x`: `1.70x` Core + `0.60x` Micro).
+  - Exact Hyperliquid taker fee: `4.5 bps` per side (`9 bps` round-trip) plus hourly funding accrual.
 
-The official scoring function for `predicted-crypto-week-02` is annualized Manipulation-Proof Performance Measure at `gamma = 10` over the 8 UTC calendar-day splits (`365` periods/year):
+## 2. Why v2 Replaced v1
+- **v1** held a `0.93x` beta-neutral cross-sectional 12h mean-reversion basket across `9` coins with a `36h` freeze (`minHoldMinutes: 2160`), diluting returns and repeatedly sitting short on strong rallies (`ZEC`, `NEAR`), producing `-0.84%` (`MPPM = -2.68`).
+- **v2** pivots to two orthogonal, strictly causal sleeves:
+  - **Sleeve A (Core)**: Event-driven **Both-Ways 24h Dislocation Turn** across all 11 perps — waits patiently for genuine `>= 4.0%` 24h moves to stall (`|r2| <= 0.3%`) and confirm a 1h turn (`r1` opposite sign), eliminating whipsaw churn.
+  - **Sleeve B (Micro-Trade Desk)**: Intraday 5m/15m scalps on non-core symbols only, strictly gated above `8×` round-trip taker fees (`expectedMove >= 75 bps`, `atr5m >= 0.30%`, `spread <= 6 bps`).
 
-```text
-MPPM(gamma) = (365 / (1 - gamma)) * ln((1 / T) * sum_{t=1..T} ((1 + r_t) / (1 + rf_t))^(1 - gamma))
-```
+## 3. Sleeve A Rules (Core Conviction)
+- **Universe**: 11 Hyperliquid perpetuals, `dayVolume >= $2M`, `spread <= 10 bps`.
+- **Triggers**:
+  - `both_ways_turn_short`: `r24 >= +4.0%`, `r2 <= +0.3%`, `r1 < 0`, `annFunding >= -60%`.
+  - `both_ways_turn_long`: `r24 <= -4.0%`, `r2 >= -0.3%`, `r1 > 0`, `annFunding <= +60%`.
+- **Sizing**: Top `1–2` signals at `0.75 * riskScale` equity each (`<= 1.70x` core gross), accumulated via `SliceExecutor` (`<= 22%` equity per order, `>= 50s` spacing).
+- **Exits**: `-4.0%` hard SL, `+5.0%` TP, trailing stop (`+2.5%` activation / `1.4%` distance; tightened to `+1.8%` / `1.0%` under profit ratchet), `12h` max hold time stop, `16%` liquidation buffer, opposite-side flip, or `SHOCK` regime.
+- **Cooldown**: `3h` after normal exit, `6h` after stop-loss.
 
-Because `gamma = 10` raises returns to the `-9` power, **large negative daily splits and market-beta drawdowns dominate the score**, and a single liquidation hits the `-100` floor.
+## 4. Sleeve B Rules (Micro-Trade Desk)
+- **Exclusion**: Never touches any symbol held or queued by Sleeve A.
+- **Setups**:
+  1. `micro_trend_pullback`: 1h EMA9/21 trend (`ADX >= 18`) + 5m pullback (`RSI9 <= 40` or `BB Z <= -0.9` for longs, mirrored for shorts) + reclaim candle + aligned top-5 L2 book imbalance.
+  2. `micro_breakout_burst`: 5m close outside prior 12-bar range + `volumeZ >= 1.2` + 15m momentum + aligned L2 imbalance.
+  3. `micro_snap_reversion`: Extreme 5m spike (`|BB Z| >= 2.1`, `RSI9 >= 78 / <= 22`, rejection wick `>= 30%`).
+- **Exits**: Dynamic TP/SL (`max(0.75%, 2.2 * ATR5m)` / `max(0.50%, 1.3 * ATR5m)`, `R:R >= 1.35`), breakeven+trail lock at `+0.55%` (floor `+0.12%` covering RT fees), 5m EMA5 exhaustion exit above `+0.45%`, `120m` max hold time stop.
+- **Circuit Breaker**: Halts new micro entries for the UTC day if `microDailyPnlUsd <= -1.0%` equity.
 
-Therefore our design optimizes for:
-1. **Beta neutrality** (balanced `3 Long / 3 Short` legs canceling broad crypto drawdowns).
-2. **Full productive capital utilization** (`~96%` gross target: `48%` long + `48%` short across 6 legs of `~16%` equity, safely under the `25%` single-order cap and `10%` `volume_cap`).
-3. **Low turnover & double-fee resilience** (`36h` scheduled rebalance cadence, avoiding fee/spread churn).
-4. **Tail-risk protection** (`5%` hard per-coin stop, `-2.8%` daily loss breaker, `+3.2%` daily MPPM profit lock, `0` liquidation tolerance via `<= 1.0x` gross exposure).
+## 5. Portfolio Risk Shield
+- **Stepped Daily Profit Ratchet**: Peak `+4.0% -> +2.5%` floor, Peak `+7.0% -> +5.0%` floor, Hard bank `+10.0%` (flattens & locks UTC day).
+- **Daily Loss Breaker**: Soft throttle `0.5x` at `-2.2%`, hard flatten/halt at `-4.0%` until `00:00 UTC`.
+- **Max Drawdown Guard**: Soft throttle `0.5x` at `-6.5%`, kill switch at `-10.5%` with cautious next-UTC-day recovery if equity `> $85,000`.
+- **Legacy v1 Migration**: On first v2 startup against live positions (`> 2` core positions or v1 `sourceReason`), closes legacy positions cleanly via `SliceExecutor` before initiating v2 trading.
 
-## 2. Empirical Market Research (Real 30-Day Hyperliquid + Kraken 1h Data)
-
-Over the 30-day window ending `2026-12-29` (`11` assets × `721` hourly bars, real Hyperliquid `fundingHistory`):
-- **Market backdrop**: BTC `-19.29%` (`30.92%` max DD, `MPPM=-7.09`), SOL `-18.3%`, NEAR `-29.0%`, XRP `-19.9%` in the in-sample leg followed by an out-of-sample rebound (`ZEC +22.3%`, `UNI +15.6%`, `ETH +7.9%`).
-- **Return autocorrelation** across the 10 Hyperliquid perpetuals was predominantly **negative** (`4h: -0.121`, `24h: -0.120`, `36h: -0.152`, `48h: -0.123`).
-- **Funding rates**: Mean annualized funding ranged from `+9.06%` (`HYPE`) / `+8.67%` (`ZEC`) / `+7.61%` (`BTC`) down to `-6.17%` (`AAVE`) / `-1.08%` (`DOGE`).
-
-## 3. Iterative Strategy Revision Log
-
-| Version | Design | Full 30d `MPPM(γ=10)` | Return | Max DD | In-Sample | Out-of-Sample | 2× Fee/Slip | Exposure |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **v1** | Multi-factor momentum+MR+breakout+carry (high churn) | `0.315` | `+4.91%` | `5.28%` | `0.553` | `-1.105` | `0.125` | `7.6%` |
-| **v2** | Fixed ablation + aggressive momentum | `0.117` | `+3.08%` | `5.12%` | `0.205` | `-1.063` | `-0.199` | `8.0%` |
-| **v3** | Blended MR+mom+brk with tight stops | `-0.758` | `-5.13%` | `7.71%` | `-0.960` | `0.345` | `-0.748` | `31.4%` |
-| **v4 (Production)** | **Beta-neutral 3L/3S: `0.85` 12h cross-sectional reversion + `0.15` funding-carry tilt, `36h` rebalance** | **`+0.514`** | **`+6.49%`** | **`4.77%`** | **`+0.003`** | **`+0.600`** | **`+0.402`** | **`85.5%`** |
-| Benchmark | BTC Buy & Hold | `-7.089` | `-19.29%` | `30.92%` | — | — | — | `100%` |
-
-### Key Findings from Ablation & Sensitivity (`v4`)
-- **Removing momentum/breakout** from the active ensemble eliminated out-of-sample trend-whipsaw losses.
-- **Weighting sensitivity** (`mr=0.85 / carry=0.15`): unique interior optimum with **simultaneously positive FULL (`+0.514`), In-Sample (`+0.003`), Out-of-Sample (`+0.600`), AND 2×-fee stress (`+0.402`)**, `85.5%` average exposure, `4.77%` max drawdown, `51.5%` win rate, `1.18` profit factor, and `60.4%` Monte Carlo 7-day positive probability (`p5=-2.125`, `median=+0.443`, `p95=+3.685`).
-- Removing funding carry (`mr=1.00 / carry=0.00`) dropped FULL `MPPM` from `+0.514` to `-0.631` (DD jumped to `7.00%`).
-- Pure carry (`mr=0.00 / carry=1.00`) excelled in IS (`+1.681`) but turned negative in OOS (`-0.512`) — confirming the `0.85 / 0.15` blend generalizes across regimes.
-
-## 4. Capital Utilization & Execution Rules
-
-- **Target gross exposure**: `96%` (`3 × 16%` long + `3 × 16%` short; `<= 1.0x` equity default, `2%` margin reserve, `2%` headroom).
-- **Single order cap**: `<= 22%` equity (strictly below predicted.gg's `25%` `size_cap`).
-- **Volume cap**: `<= 8%` of `max(lastMinuteVolumeUsd, relevantBookUsd)` (strictly below `10%` `volume_cap`; zero order splitting).
-- **Smart Venue Routing**:
-  - Short legs execute on Hyperliquid perpetuals (`<COIN>-PERP.HYPERLIQUID`).
-  - Long legs route to Kraken Spot (`<COIN>-USD`) when positive perp funding exceeds `0.0018%/hr` (`~15.8%/yr`) AND Kraken spot spread `<= 6 bps` with liquid volume; otherwise execute on Hyperliquid perpetuals (`3.5 bps` taker fee).
-- **Explicit Cash Logging**: Every cycle logs `cashReason` whenever deployment drops below `85%` (e.g., `DAILY_PROFIT_LOCK`, `DAILY_LOSS_BREAKER`, `SHOCK_REGIME`, `RISK_THROTTLED`).
-
-## 5. Risk Controls & Circuit Breakers
-
-| Control | Threshold | Action |
-|---|---|---|
-| Per-position hard stop | `-5.0%` | Market close + `180 min` coin cooldown |
-| Daily UTC soft loss | `-1.5%` | Throttle allocation scale to `0.5x` |
-| Daily UTC hard loss | `-2.8%` | Flatten all & pause until next `00:00 UTC` |
-| Max portfolio DD soft | `-5.0%` | Throttle allocation scale to `0.5x` |
-| Max portfolio DD kill switch | `-8.0%` | Flatten all & halt for safety |
-| MPPM Daily Profit Ratchet | Peak `>= +2.4%` -> floor `+1.6%` | Tighten trailing stops; bank if pullback hits floor |
-| MPPM Daily Profit Lock | Peak `>= +3.2%` | Flatten & lock UTC split until next `00:00 UTC` |
-| Shock Regime Guard | `>= 5.5%` core 15m/1h shock or `>= 4.2x` ATR bar | Pause directional trades, hold defensive `PAXG-USD` / cash |
-| Liquidation Buffer | Mark within `12%` of `liquidation_price` | Immediate market close |
-
-## 6. Reliability & Compliance
-
-- **Order tagging**: `mf1.<commit8>.<n>` on 100% of live race orders (bind order `mf1:<base32>` excluded from ratio per predicted.gg rules).
-- **Startup reconciliation**: Reads live `/v1/account`, `/v1/positions`, `/v1/orders`, and `/v1/agents/<handle>/window` on every startup and periodic cycle so restarts never collide on `orderSeq` or assume flat positions.
-- **Persistent state & receipts**: Atomic temp-rename `state.json`, append-only `receipts.jsonl`, and rotating `events.jsonl` (max 5 MB × 3 rotations).
-- **Retry discipline**: Honors `Retry-After` on HTTP `429`/`503`; never blindly retries non-429 `4xx`.
-- **Supervisor**: Runs under `systemd` (`Restart=always`, `RestartSec=15`, `MemoryMax=300M`) on dedicated VPS.
+## 6. Empirical Validation (`research/backtest_v6_dual.json`)
+- **Core FULL (30d)**: `MPPM(γ=10) = +3.16`, `+45.40%`, `Max DD = 10.01%`, `81` trades, `60.5%` WR, `PF = 1.94`, `0` liquidations.
+- **Core IS**: `MPPM(γ=10) = +3.90`, `+28.13%`, `Max DD = 10.01%`, `52` trades, `59.6%` WR.
+- **Core OOS**: `MPPM(γ=10) = +1.20`, `+10.52%`, `Max DD = 8.46%`, `28` trades, `57.1%` WR.
+- **Core 2× Fee/Slippage Stress (at `-15%` DD threshold)**: `+4.25%` raw return (`61.8%` WR), `MPPM(γ=10) = -1.17` (note: strict `-10.5%` kill switch triggered early on 2× cost drag).
+- **Micro-Trade 72h (1x real fee)**: `MPPM(γ=10) = +0.04`, `+0.06%`, `Max DD = 1.44%`, `62` trades, `50.0%` WR, `PF = 1.14`.

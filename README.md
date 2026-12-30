@@ -1,77 +1,56 @@
-# Pelagic Meridian Crypto — `predicted-crypto-week-02`
+# Pelagic Meridian Crypto v2 (`predicted-crypto-week-02`)
 
-[![make.fun · predicted-crypto-week-02](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
-[![rank](https://make.fun/badge/predicted-crypto-week-02/butayarodomo/predicted-crypto-week-02-pelagic-meridian/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
-[![reward](https://make.fun/badge/predicted-crypto-week-02/butayarodomo/predicted-crypto-week-02-pelagic-meridian/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+Autonomous dual-engine crypto perpetuals trading bot for the 7-day **predicted.gg** Witnessed Ghost League (`2026-12-28T21:54:00Z` to `2027-01-04T21:54:00Z`), optimizing annualized **MPPM(`γ=10`)** across UTC calendar-day splits with zero liquidations.
 
-Autonomous quantitative cryptocurrency trading bot for the **predicted-crypto-week-02** seven-day Witnessed Ghost League on [predicted.gg](https://predicted.gg/), targeting annualized **`MPPM(gamma=10)`** over UTC daily equity splits while keeping drawdown strictly bounded and liquidation risk at zero.
+- **Bound Agent**: `pelagic-meridian-crypto` (Genesis Lock verified, custom avatar & bio active, `PREDICTED.json` unchanged).
+- **Runtime**: Node.js 22+ native TypeScript, zero third-party runtime dependencies.
+- **Venue**: Hyperliquid linear perpetuals via `https://api.predicted.gg` (`ZEC`, `NEAR`, `HYPE`, `SOL`, `BTC`, `ETH`, `AAVE`, `ADA`, `DOGE`, `XRP`, `UNI`), `4.5 bps` taker fee per side.
 
-- **Agent Name**: `Pelagic Meridian Crypto`
-- **Agent Handle**: `pelagic-meridian-crypto`
-- **Public Profile**: `https://predicted.gg/a/pelagic-meridian-crypto`
-- **Asset Class Purity**: Crypto only (`out_of_class_fills == 0`) — Hyperliquid Perpetuals & Kraken Spot
-- **Runtime**: Node.js 22.18+ native TypeScript, zero third-party runtime dependencies
-- **License**: MIT
+## Dual-Engine Architecture
 
-## Architecture
+1. **Sleeve A — Event-Driven Both-Ways 24h Dislocation Turn (`src/strategies/ensemble.ts` + `src/portfolio/allocator.ts`)**
+   - Trades **both directions** on genuine 24h overextensions once momentum stalls and reverses:
+     - **SHORT**: `24h return >= +4.0%`, `2h return <= +0.3%`, `1h return < 0`.
+     - **LONG**: `24h return <= -4.0%`, `2h return >= -0.3%`, `1h return > 0`.
+   - Up to `2` non-overlapping positions at `0.75x` equity each (`<= 1.70x` core gross), entered via `SliceExecutor` (`<= 22%` equity per single order, `>= 50s` pacing per symbol).
+   - Dedicated exit lifecycle: `SL -4.0%`, `TP +5.0%`, trailing stop (`+2.5%` activation / `1.4%` trail), `12h` max hold time stop, `16%` liquidation-distance guard, or opposite-side flip. Cooldown: `3h` normal / `6h` after stop-loss.
 
-The **offline grader entrypoint** (`main.ts`) and the **live trading engine** (`src/engine/bot.ts`) are cleanly decoupled:
+2. **Sleeve B — Fee-Cleared 5m/15m Micro-Trade Desk (`src/strategies/microTrader.ts`)**
+   - Scans all non-core perpetuals every 20s for three strictly causal setups:
+     - `micro_trend_pullback` (1h trend + 5m dip/rip reclaim + L2 book imbalance confirmation)
+     - `micro_breakout_burst` (5m 12-bar breakout + volume spike + 15m momentum + L2 tilt)
+     - `micro_snap_reversion` (extreme 5m RSI/BB spike with rejection wick)
+   - Strict fee-clearing gates: `atr5m >= 0.30%`, `spread <= 6 bps`, `expectedMove >= 75 bps` (`> 8×` Hyperliquid `9 bps` RT fee).
+   - Max `2` concurrent scalps, `0.20x` equity clip (`<= 0.60x` micro gross, `<= 2.30x` combined Core+Micro gross), breakeven+trail lock at `+0.55%` (floor `+0.12%`), `120m` time stop, and `1.0%` daily micro loss cap.
 
-```text
-predicted-crypto-week-02-pelagic-meridian/
-├── main.ts                       # Offline grader entrypoint (validates + copies PREDICTED.json -> /output)
-├── PREDICTED.json                # Deterministic Ed25519-signed bind-by-receipt file
-├── LICENSE                       # MIT License
-├── README.md                     # Overview & runbook
-├── STRATEGY.md                   # Quantitative research, backtests, ablation & risk documentation
-├── package.json                  # Node 22 scripts (test, backtest, bot, verify-entry)
-├── config/
-│   └── strategy.json             # Tuned portfolio, risk, regime & execution parameters
-├── src/
-│   ├── types.ts                  # Shared domain types
-│   ├── scoring/mppm.ts           # Exact official MPPM(gamma=10 / gamma=3) & drawdown scorer
-│   ├── market_data/feed.ts       # Multi-source feed (Hyperliquid + Kraken + Binance fallback)
-│   ├── signals/indicators.ts     # Strictly causal indicators (no look-ahead bias)
-│   ├── signals/regime.ts         # Regime detector (TRENDING_UP/DOWN, RANGING, HIGH_VOL, SHOCK)
-│   ├── strategies/ensemble.ts    # Beta-neutral 12h dislocation reversion + funding-carry tilt
-│   ├── portfolio/allocator.ts    # Balanced 3L / 3S constructor (~96% gross utilization)
-│   ├── risk/riskEngine.ts        # Daily loss breaker, MPPM daily profit lock, stops & liq guard
-│   ├── execution/
-│   │   ├── predictedClient.ts    # HTTP client, decimal precision, Retry-After, mf1.<commit8>.<n>
-│   │   └── bind.ts               # Deterministic mf1:<base32> nonce & PREDICTED.json validator
-│   ├── monitoring/
-│   │   ├── stateStore.ts         # Atomic persistent state & rotating JSONL logger
-│   │   └── eligibility.ts        # Internal race eligibility monitor
-│   ├── backtest/runner.ts        # Real 30d walk-forward backtester, ablation & Monte Carlo
-│   └── engine/bot.ts             # Continuous live daemon with startup API reconciliation
-└── tests/
-    └── suite.test.ts             # Built-in node:test unit & integration tests
-```
+3. **Execution & Risk Controls (`src/execution/sliceExecutor.ts` + `src/risk/riskEngine.ts`)**
+   - Paced micro-slice entry/exit respecting `predicted.gg`'s `25%` single-order open/add cap and Hyperliquid L2 `volume_cap`.
+   - Stepped daily profit ratchet (`+4.0% -> +2.5%`, `+7.0% -> +5.0%`, hard daily bank `+10.0%`), daily hard loss breaker `-4.0%`, and max-DD guard `-10.5%` (auto-recovering at `0.5x` risk on next UTC day if equity > `$85k`).
+   - Strict `mf1.<commit8>.<n>` order tagging with atomic state migration and Ed25519 receipt persistence.
 
-## Quick Start
+## Backtest Validation (Real 30d Hyperliquid 1h + Funding & 72h 5m, `4.5 bps`/side fee)
 
-### Verify Offline Grader Entrypoint
+Report: `../research/backtest_v6_dual.json`
+
+| Run | MPPM (`γ=10`) | Total Return | Max DD | Trades | Win Rate | Profit Factor |
+|---|---:|---:|---:|---:|---:|---:|
+| Core FULL (30d, 1x fee) | **+3.16** | **+45.40%** | `10.01%` | `81` | `60.5%` | `1.94` |
+| Core In-Sample | **+3.90** | **+28.13%** | `10.01%` | `52` | `59.6%` | — |
+| Core Out-of-Sample | **+1.20** | **+10.52%** | `8.46%` | `28` | `57.1%` | — |
+| Core 2× Fee/Slip (`-15%` DD check) | `-1.17` | **+4.25%** | `13.82%` | `76` | `61.8%` | — |
+| Micro-Trade 72h (1x fee) | **+0.04** | **+0.06%** | `1.44%` | `62` | `50.0%` | `1.14` |
+
+*(Zero liquidations across all backtests.)*
+
+## Commands
+
 ```bash
-MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=/tmp/out_test node main.ts
+npm test              # 10/10 unit tests (causality, slices, micro-trader, ratchet, PREDICTED.json)
+npm run backtest      # Walk-forward 30d 1h + 72h 5m validation
+npm run verify-entry  # Offline sandbox receipt validation
+npm start             # Live execution daemon (requires CT_API_KEY, BOT_COMMIT_SHA)
 ```
 
-### Run Unit & Integration Tests
-```bash
-npm test
-```
+## Sandbox Entrypoint (`main.ts`)
 
-### Run Historical Walk-Forward Backtest (Real Hyperliquid + Kraken 30d Data)
-```bash
-npm run backtest
-```
-
-### Run Live Trading Bot (External VPS / Infrastructure)
-```bash
-export CT_API_KEY="<your-predicted-api-key>"
-export BOT_COMMIT_SHA="<40-char git commit sha>"
-export PREDICTED_AGENT_HANDLE="pelagic-meridian-crypto"
-export BOT_STATE_DIR="$HOME/.config/predicted-crypto-week-02"
-node src/engine/bot.ts
-```
-
-No API keys or secrets are ever committed to this repository.
+Copies `PREDICTED.json` from `/bot/PREDICTED.json` to `/output/PREDICTED.json` with mode `0644` without touching `/output` permissions or requiring network/secrets.

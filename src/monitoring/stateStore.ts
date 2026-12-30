@@ -1,4 +1,4 @@
-// Persistent atomic state store & rotating structured JSON logger (capped disk footprint).
+// Persistent atomic state store & rotating structured JSON logger (v2, backward-compatible migration).
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ const MAX_ROTATIONS = 3;
 
 export function createInitialState(commit8: string, startingEquity: number, nowIso: string): BotState {
   return {
-    version: 1,
+    version: 2,
     commit8,
     orderSeq: 0,
     startedAtUtc: nowIso,
@@ -22,6 +22,11 @@ export function createInitialState(commit8: string, startingEquity: number, nowI
     globalKillSwitch: false,
     shockUntilMs: 0,
     cooldowns: {},
+    microCooldowns: {},
+    lastSliceTimeBySymbol: {},
+    microDailyPnlUsd: 0,
+    microTradesToday: 0,
+    coreDailyLockFloorPct: null,
     trackedPositions: {},
     totalAcceptedOrders: 0,
     totalTaggedOrders: 0,
@@ -55,14 +60,28 @@ export class StateStore {
       return createInitialState(commit8, fallbackEquity, new Date().toISOString());
     }
     try {
-      const parsed = JSON.parse(readFileSync(this.statePath, 'utf8')) as BotState;
-      // Preserve sequence & peak tracking across restarts; update commit8 if upgraded
-      if (parsed.commit8 !== commit8 && /^[0-9a-f]{8}$/.test(commit8)) {
-        parsed.commit8 = commit8;
+      const parsed = JSON.parse(readFileSync(this.statePath, 'utf8')) as Partial<BotState>;
+      const base = createInitialState(commit8, fallbackEquity, new Date().toISOString());
+      const merged: BotState = {
+        ...base,
+        ...parsed,
+        version: 2,
+        commit8: /^[0-9a-f]{8}$/.test(commit8) ? commit8 : (parsed.commit8 ?? base.commit8),
+        cooldowns: parsed.cooldowns ?? {},
+        microCooldowns: parsed.microCooldowns ?? {},
+        lastSliceTimeBySymbol: parsed.lastSliceTimeBySymbol ?? {},
+        microDailyPnlUsd: Number.isFinite(parsed.microDailyPnlUsd) ? (parsed.microDailyPnlUsd as number) : 0,
+        microTradesToday: Number.isFinite(parsed.microTradesToday) ? (parsed.microTradesToday as number) : 0,
+        coreDailyLockFloorPct: parsed.coreDailyLockFloorPct ?? null,
+        trackedPositions: parsed.trackedPositions ?? {},
+      };
+      // Migrate legacy v1 tracked positions without explicit sleeve field
+      for (const meta of Object.values(merged.trackedPositions)) {
+        if (meta.sleeve !== 'core' && meta.sleeve !== 'micro') {
+          meta.sleeve = 'core';
+        }
       }
-      parsed.cooldowns ??= {};
-      parsed.trackedPositions ??= {};
-      return parsed;
+      return merged;
     } catch {
       return createInitialState(commit8, fallbackEquity, new Date().toISOString());
     }

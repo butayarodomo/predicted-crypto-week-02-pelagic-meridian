@@ -1,9 +1,11 @@
-// Shared domain types for Pelagic Meridian Crypto (Node 22 native TypeScript, zero deps).
+// Shared domain types for Pelagic Meridian Crypto v2 (Node 22 native TypeScript, zero deps).
 
 export type RegimeKind = 'TRENDING_UP' | 'TRENDING_DOWN' | 'RANGING' | 'HIGH_VOL' | 'SHOCK';
 
 export type VenueKind = 'HYPERLIQUID' | 'KRAKEN';
 export type InstrumentType = 'perp' | 'spot';
+export type SleeveKind = 'core' | 'micro';
+export type MicroSetupKind = 'micro_trend_pullback' | 'micro_breakout_burst' | 'micro_snap_reversion';
 
 export interface Candle {
   timestamp: number; // ms epoch open time
@@ -33,6 +35,9 @@ export interface LiveTicker {
   lastMinuteVolumeUsd: number;
   topBookUsd: number;
   totalShownBookUsd: number;
+  bidDepthUsd: number;
+  askDepthUsd: number;
+  bookImbalance: number; // -1..+1 based on top-5 L2 bid vs ask depth
   timestampMs: number;
 }
 
@@ -69,6 +74,7 @@ export interface IndicatorSnapshot {
   adx14: number;
   plusDi: number;
   minusDi: number;
+  roc4h: number;
   roc6h: number;
   roc12h: number;
   roc24h: number;
@@ -84,6 +90,32 @@ export interface IndicatorSnapshot {
   prevBarRangeAtr: number;
   relativeStrength12h: number;
   relativeStrength24h: number;
+}
+
+export interface MicroIndicatorSnapshot {
+  price: number;
+  ema5: number;
+  ema13: number;
+  ema21: number;
+  rsi9: number;
+  bbMid: number;
+  bbUpper: number;
+  bbLower: number;
+  bbZScore: number;
+  bbBandwidthPctile: number;
+  atr5m: number;
+  atr5mPct: number;
+  volumeZ: number;
+  high12: number;
+  low12: number;
+  roc5m1: number;
+  roc5m3: number;
+  roc5m6: number;
+  vwapSession: number;
+  upperWickRatio: number;
+  lowerWickRatio: number;
+  isGreenCandle: boolean;
+  isRedCandle: boolean;
 }
 
 export interface RegimeState {
@@ -118,13 +150,27 @@ export interface StrategySignal {
   rejectReason?: string;
 }
 
+export interface MicroSignal {
+  coin: string;
+  symbol: string;
+  side: 'long' | 'short';
+  setup: MicroSetupKind;
+  score: number; // 0..1 conviction strength
+  atr5mPct: number;
+  expectedMovePct: number;
+  targetWeight: number; // fraction of equity (<= maxSingleOrderPct)
+  stopPct: number;
+  tpPct: number;
+  reasons: string[];
+}
+
 export interface TargetAllocation {
   coin: string;
   symbol: string;
   venue: VenueKind;
   instrumentType: InstrumentType;
   side: 'long' | 'short';
-  targetWeight: number; // fraction of equity (signed notional magnitude > 0)
+  targetWeight: number; // fraction of equity (can exceed 0.25; executed via SliceExecutor)
   targetNotionalUsd: number;
   estimatedPrice: number;
   riskUsd: number;
@@ -139,6 +185,34 @@ export interface PortfolioPlan {
   cashReason: string;
   regime: RegimeState;
   timestampMs: number;
+}
+
+export interface SliceConfig {
+  maxSliceEquityPct: number;
+  maxBookShare: number;
+  minSliceIntervalMs: number;
+  closeMaxSliceUsd: number;
+  closeSliceIntervalMs: number;
+}
+
+export interface MicroTradeConfig {
+  enabled: boolean;
+  maxConcurrent: number;
+  clipEquityPct: number;
+  maxGrossPct: number;
+  minAtr5mPct: number;
+  maxSpreadBps: number;
+  minExpectedEdgeBps: number;
+  tpAtrMult: number;
+  slAtrMult: number;
+  minTpPct: number;
+  minSlPct: number;
+  trailActivatePct: number;
+  trailAtrMult: number;
+  maxHoldMinutes: number;
+  cooldownMinutes: number;
+  stopCooldownMinutes: number;
+  dailyLossCapPct: number;
 }
 
 export interface StrategyConfig {
@@ -164,6 +238,7 @@ export interface StrategyConfig {
     targetUtilizationMin: number;
     targetUtilizationMax: number;
     maxGrossExposure: number;
+    maxTotalCombinedGross?: number;
     maxSinglePositionPct: number;
     maxSingleOrderPct: number;
     volumeCapShare: number;
@@ -216,6 +291,8 @@ export interface StrategyConfig {
     defensivePaxgAllocationPct: number;
     bootstrapMinFillsTarget: number;
   };
+  slice: SliceConfig;
+  micro: MicroTradeConfig;
 }
 
 export interface InstrumentSpec {
@@ -285,6 +362,7 @@ export interface TrackedPositionMeta {
   symbol: string;
   coin: string;
   side: 'long' | 'short';
+  sleeve: SleeveKind;
   entryPrice: number;
   entryTimeMs: number;
   highWatermark: number;
@@ -295,6 +373,8 @@ export interface TrackedPositionMeta {
   atrPctAtEntry: number;
   lastSignalScore: number;
   sourceReason: string;
+  maxHoldMs?: number;
+  breakevenLocked?: boolean;
 }
 
 export interface BotState {
@@ -310,7 +390,12 @@ export interface BotState {
   dailyLossHalted: boolean;
   globalKillSwitch: boolean;
   shockUntilMs: number;
-  cooldowns: Record<string, number>; // coin -> epoch ms
+  cooldowns: Record<string, number>; // coin -> epoch ms (core stop cooldown)
+  microCooldowns: Record<string, number>; // coin -> epoch ms (micro cooldown)
+  lastSliceTimeBySymbol: Record<string, number>; // symbol -> last open/add or close slice epoch ms
+  microDailyPnlUsd: number;
+  microTradesToday: number;
+  coreDailyLockFloorPct: number | null;
   trackedPositions: Record<string, TrackedPositionMeta>;
   totalAcceptedOrders: number;
   totalTaggedOrders: number;

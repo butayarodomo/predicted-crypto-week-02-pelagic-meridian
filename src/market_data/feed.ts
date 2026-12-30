@@ -1,5 +1,5 @@
-// Multi-source verified market data engine (Hyperliquid Perps + Kraken Spot + Binance fallback).
-// Enforces timestamp freshness and cross-venue price divergence guards.
+// Multi-source verified market data engine (Hyperliquid Perps L2 + 5m/15m/1h + Kraken Spot + Binance fallback).
+// Enforces timestamp freshness, top-5 L2 book imbalance, and cross-venue price divergence guards.
 
 import type { AssetMarketSnapshot, Candle, LiveTicker, StrategyConfig } from '../types.ts';
 
@@ -110,6 +110,7 @@ export async function fetchHyperliquidMetaCtxs(): Promise<Map<string, LiveTicker
     const spreadBps = midPrice > 0 ? Math.max(0.1, ((ask - bid) / midPrice) * 10000) : 5;
     const dayVol = Number(ctx.dayNtlVlm ?? 0);
     const oiBase = Number(ctx.openInterest ?? 0);
+    const estDepth = Math.max(150000, dayVol * 0.005);
     map.set(coin, {
       coin,
       symbol: `${coin}-PERP.HYPERLIQUID`,
@@ -126,29 +127,57 @@ export async function fetchHyperliquidMetaCtxs(): Promise<Map<string, LiveTicker
       dayVolumeUsd: dayVol,
       lastMinuteVolumeUsd: dayVol / 1440,
       topBookUsd: Math.max(25000, dayVol * 0.0005),
-      totalShownBookUsd: Math.max(150000, dayVol * 0.005),
+      totalShownBookUsd: estDepth,
+      bidDepthUsd: estDepth,
+      askDepthUsd: estDepth,
+      bookImbalance: 0,
       timestampMs: now,
     });
   }
   return map;
 }
 
-export async function fetchHyperliquidBook(coin: string): Promise<{ bid: number; ask: number; totalShownBookUsd: number; topBookUsd: number } | null> {
+export async function fetchHyperliquidBook(coin: string): Promise<{
+  bid: number;
+  ask: number;
+  totalShownBookUsd: number;
+  topBookUsd: number;
+  bidDepthUsd: number;
+  askDepthUsd: number;
+  bookImbalance: number;
+} | null> {
   try {
-    const resp = (await fetchJsonWithTimeout('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ type: 'l2Book', coin }),
-    }, 6000)) as { levels?: [{ px: string; sz: string }[], { px: string; sz: string }[]] };
+    const resp = (await fetchJsonWithTimeout(
+      'https://api.hyperliquid.xyz/info',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'l2Book', coin }),
+      },
+      6000,
+    )) as { levels?: [{ px: string; sz: string }[], { px: string; sz: string }[]] };
     const bids = resp?.levels?.[0] ?? [];
     const asks = resp?.levels?.[1] ?? [];
     if (bids.length === 0 || asks.length === 0) return null;
     const bid = Number(bids[0].px);
     const ask = Number(asks[0].px);
     const topBookUsd = Math.min(Number(bids[0].sz) * bid, Number(asks[0].sz) * ask);
-    const bidSum = bids.reduce((a, lv) => a + Number(lv.px) * Number(lv.sz), 0);
-    const askSum = asks.reduce((a, lv) => a + Number(lv.px) * Number(lv.sz), 0);
-    return { bid, ask, topBookUsd, totalShownBookUsd: Math.min(bidSum, askSum) };
+    const top5Bids = bids.slice(0, 5);
+    const top5Asks = asks.slice(0, 5);
+    const bidDepthUsd = top5Bids.reduce((a, lv) => a + Number(lv.px) * Number(lv.sz), 0);
+    const askDepthUsd = top5Asks.reduce((a, lv) => a + Number(lv.px) * Number(lv.sz), 0);
+    const totalBidAll = bids.reduce((a, lv) => a + Number(lv.px) * Number(lv.sz), 0);
+    const totalAskAll = asks.reduce((a, lv) => a + Number(lv.px) * Number(lv.sz), 0);
+    const bookImbalance = (bidDepthUsd - askDepthUsd) / Math.max(1, bidDepthUsd + askDepthUsd);
+    return {
+      bid,
+      ask,
+      topBookUsd,
+      totalShownBookUsd: Math.min(totalBidAll, totalAskAll),
+      bidDepthUsd,
+      askDepthUsd,
+      bookImbalance,
+    };
   } catch {
     return null;
   }
@@ -172,7 +201,10 @@ export async function fetchHyperliquidCandles(
   return parseHyperliquidCandles(raw);
 }
 
-export async function fetchHyperliquidFundingHistory(coin: string, lookbackHours: number): Promise<{ time: number; rate: number; premium: number }[]> {
+export async function fetchHyperliquidFundingHistory(
+  coin: string,
+  lookbackHours: number,
+): Promise<{ time: number; rate: number; premium: number }[]> {
   const startTime = Date.now() - lookbackHours * 3600_000;
   const raw = await fetchWithRetry('https://api.hyperliquid.xyz/info', {
     method: 'POST',
@@ -192,6 +224,7 @@ export async function fetchHyperliquidFundingHistory(coin: string, lookbackHours
 
 export async function fetchKrakenTickers(spotToKrakenPair: Record<string, string>): Promise<Map<string, LiveTicker>> {
   const pairs = Object.values(spotToKrakenPair).join(',');
+  if (!pairs) return new Map();
   const resp = (await fetchWithRetry(`https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(pairs)}`)) as {
     error?: string[];
     result?: Record<string, { a: string[]; b: string[]; c: string[]; v: string[]; p: string[] }>;
@@ -218,7 +251,9 @@ export async function fetchKrakenTickers(spotToKrakenPair: Record<string, string
     if (!(last > 0)) continue;
     const spreadBps = ((ask - bid) / last) * 10000;
     const dayVolUsd = vol24Base * last;
-    const topUsd = Math.max(5000, Math.min(bidSz * bid, askSz * ask));
+    const bidDepthUsd = Math.max(5000, bidSz * bid);
+    const askDepthUsd = Math.max(5000, askSz * ask);
+    const topUsd = Math.min(bidDepthUsd, askDepthUsd);
     map.set(coin, {
       coin,
       symbol: sym,
@@ -236,6 +271,9 @@ export async function fetchKrakenTickers(spotToKrakenPair: Record<string, string
       lastMinuteVolumeUsd: dayVolUsd / 1440,
       topBookUsd: topUsd,
       totalShownBookUsd: topUsd * 4,
+      bidDepthUsd,
+      askDepthUsd,
+      bookImbalance: (bidDepthUsd - askDepthUsd) / Math.max(1, bidDepthUsd + askDepthUsd),
       timestampMs: now,
     });
   }
@@ -252,7 +290,11 @@ export async function fetchKrakenOhlc(krakenPair: string, intervalMinutes = 60):
   return parseKrakenOhlc(result[arrKey]);
 }
 
-export async function fetchBinanceFallbackCandles(coin: string, interval: '15m' | '1h', limit = 160): Promise<Candle[]> {
+export async function fetchBinanceFallbackCandles(
+  coin: string,
+  interval: '5m' | '15m' | '1h',
+  limit = 160,
+): Promise<Candle[]> {
   const pair = `${coin}USDT`;
   const resp = (await fetchWithRetry(
     `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=${interval}&limit=${limit}`,
@@ -272,15 +314,18 @@ export async function fetchBinanceFallbackCandles(coin: string, interval: '15m' 
     .filter((c) => Number.isFinite(c.timestamp) && c.close > 0);
 }
 
-/** Collect live validated market snapshots across the full crypto universe. */
+/** Collect live validated market snapshots across the full crypto universe.
+ *  When `fastOnly` is true, refreshes live tickers, L2 depth, and 5m candles while reusing cached 1h/15m candles.
+ */
 export async function fetchMarketSnapshots(
   cfg: StrategyConfig,
   allowedCoins?: Set<string>,
+  options: { fastOnly?: boolean; prevSnapshots?: Map<string, AssetMarketSnapshot> } = {},
 ): Promise<Map<string, AssetMarketSnapshot>> {
   const now = Date.now();
   const [hlResult, krResult] = await Promise.allSettled([
     fetchHyperliquidMetaCtxs(),
-    fetchKrakenTickers(cfg.universe.spotToKrakenPair),
+    options.fastOnly && options.prevSnapshots ? Promise.resolve(new Map<string, LiveTicker>()) : fetchKrakenTickers(cfg.universe.spotToKrakenPair),
   ]);
 
   const hlMap = hlResult.status === 'fulfilled' ? hlResult.value : new Map<string, LiveTicker>();
@@ -292,13 +337,15 @@ export async function fetchMarketSnapshots(
   const out = new Map<string, AssetMarketSnapshot>();
   await Promise.all(
     coins.map(async (coin) => {
+      const prev = options.prevSnapshots?.get(coin);
       const perp = hlMap.get(coin) ?? null;
-      const spot = krMap.get(coin) ?? null;
-      let candles1h: Candle[] = [];
-      let candles15m: Candle[] = [];
-      let source = 'none';
+      const spot = krMap.get(coin) ?? prev?.spot ?? null;
+      let candles1h: Candle[] = prev?.candles1h ?? [];
+      let candles15m: Candle[] = prev?.candles15m ?? [];
+      let candles5m: Candle[] = prev?.candles5m ?? [];
+      let source = prev?.source ?? 'none';
 
-      // Fetch real L2 book depth for Hyperliquid perps so volume_cap sizing uses real book depth
+      // Always refresh real L2 top-5 book depth & imbalance for Hyperliquid perps
       if (perp) {
         const bk = await fetchHyperliquidBook(coin);
         if (bk && bk.bid > 0 && bk.ask > 0) {
@@ -307,17 +354,26 @@ export async function fetchMarketSnapshots(
           perp.spreadBps = Math.max(0.1, ((bk.ask - bk.bid) / perp.price) * 10000);
           perp.topBookUsd = bk.topBookUsd;
           perp.totalShownBookUsd = bk.totalShownBookUsd;
+          perp.bidDepthUsd = bk.bidDepthUsd;
+          perp.askDepthUsd = bk.askDepthUsd;
+          perp.bookImbalance = bk.bookImbalance;
         }
       }
 
+      const needFullCandles = !options.fastOnly || candles1h.length < 55 || candles15m.length < 10;
       try {
         if (perp) {
-          [candles1h, candles15m] = await Promise.all([
-            fetchHyperliquidCandles(coin, '1h', 160),
-            fetchHyperliquidCandles(coin, '15m', 36),
-          ]);
+          if (needFullCandles) {
+            [candles1h, candles15m, candles5m] = await Promise.all([
+              fetchHyperliquidCandles(coin, '1h', 160),
+              fetchHyperliquidCandles(coin, '15m', 36),
+              fetchHyperliquidCandles(coin, '5m', 12),
+            ]);
+          } else {
+            candles5m = await fetchHyperliquidCandles(coin, '5m', 12);
+          }
           source = 'hyperliquid';
-        } else if (cfg.universe.spotToKrakenPair[`${coin}-USD`]) {
+        } else if (needFullCandles && cfg.universe.spotToKrakenPair[`${coin}-USD`]) {
           const kp = cfg.universe.spotToKrakenPair[`${coin}-USD`];
           [candles1h, candles15m] = await Promise.all([fetchKrakenOhlc(kp, 60), fetchKrakenOhlc(kp, 15)]);
           source = 'kraken';
@@ -325,13 +381,18 @@ export async function fetchMarketSnapshots(
       } catch {
         // fallback to Binance
         try {
-          [candles1h, candles15m] = await Promise.all([
-            fetchBinanceFallbackCandles(coin, '1h', 160),
-            fetchBinanceFallbackCandles(coin, '15m', 120),
-          ]);
+          if (needFullCandles) {
+            [candles1h, candles15m, candles5m] = await Promise.all([
+              fetchBinanceFallbackCandles(coin, '1h', 160),
+              fetchBinanceFallbackCandles(coin, '15m', 120),
+              fetchBinanceFallbackCandles(coin, '5m', 144),
+            ]);
+          } else {
+            candles5m = await fetchBinanceFallbackCandles(coin, '5m', 144);
+          }
           source = 'binance-fallback';
         } catch {
-          source = 'unavailable';
+          source = prev ? prev.source : 'unavailable';
         }
       }
 
@@ -352,7 +413,7 @@ export async function fetchMarketSnapshots(
         spot,
         candles1h,
         candles15m,
-        candles5m: [],
+        candles5m,
         fundingHistory: [],
         source,
         fetchedAtMs: now,
