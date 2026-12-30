@@ -1,6 +1,10 @@
 # Pelagic Meridian Crypto v2 (`predicted-crypto-week-02`)
 
-Autonomous dual-engine crypto perpetuals trading bot for the 7-day **predicted.gg** Witnessed Ghost League (`2026-12-28T21:54:00Z` to `2027-01-04T21:54:00Z`), optimizing annualized **MPPM(`γ=10`)** across UTC calendar-day splits with zero liquidations.
+[![make.fun · predicted-crypto-week-02](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![rank](https://make.fun/badge/predicted-crypto-week-02/butayarodomo/predicted-crypto-week-02-pelagic-meridian/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![reward](https://make.fun/badge/predicted-crypto-week-02/butayarodomo/predicted-crypto-week-02-pelagic-meridian/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+
+Autonomous dual-engine crypto perpetuals trading bot for the 7-day **predicted.gg** Witnessed Ghost League (`2026-12-28T21:54:00Z` to `2027-01-04T21:54:00Z`) on [make.fun/bounty/predicted-crypto-week-02](https://make.fun/bounty/predicted-crypto-week-02), optimizing annualized **MPPM(`γ=10`)** across UTC calendar-day splits with zero liquidations.
 
 - **Bound Agent**: `pelagic-meridian-crypto` (Genesis Lock verified, custom avatar & bio active, `PREDICTED.json` unchanged).
 - **Runtime**: Node.js 22+ native TypeScript, zero third-party runtime dependencies.
