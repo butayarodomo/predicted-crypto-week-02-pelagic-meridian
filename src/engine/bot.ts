@@ -138,12 +138,18 @@ export class TradingBot {
           'reconciled_on_startup',
           'core',
         );
-      } else if (existing.sleeve !== 'core' && existing.sleeve !== 'micro') {
-        existing.sleeve = 'core';
+      } else {
+        if (existing.sleeve !== 'core' && existing.sleeve !== 'micro') {
+          existing.sleeve = 'core';
+        }
+        const avgCost = Number(p.avg_cost || 0);
+        if (avgCost > 0) {
+          existing.entryPrice = avgCost;
+        }
       }
     }
     for (const sym of Object.keys(this.state.trackedPositions)) {
-      if (!liveSymbols.has(sym)) {
+      if (!liveSymbols.has(sym) && Date.now() - (this.state.trackedPositions[sym]?.entryTimeMs ?? 0) > 15_000) {
         delete this.state.trackedPositions[sym];
         this.corePendingCloseSymbols.delete(sym);
         this.activeCoreTargets.delete(sym);
@@ -267,13 +273,22 @@ export class TradingBot {
       const fillPx = Number(accepted.order.avg_fill_price || pos.mark_price || 0);
       if (filled > 0) this.state.totalFilledOrders++;
 
-      if (sleeve === 'micro' && meta && filled > 0 && fillPx > 0) {
-        const entryPx = meta.entryPrice > 0 ? meta.entryPrice : Number(pos.avg_cost || fillPx);
-        const grossPnl = meta.side === 'long' ? (fillPx - entryPx) * filled : (entryPx - fillPx) * filled;
-        const estFee = fillPx * filled * 0.00045 + entryPx * filled * 0.00045;
-        this.state.microDailyPnlUsd += grossPnl - estFee;
-        const cdMin = reason.includes('stop_loss') ? this.cfg.micro.stopCooldownMinutes : this.cfg.micro.cooldownMinutes;
-        this.state.microCooldowns[posCoin(pos.symbol)] = Date.now() + cdMin * 60_000;
+      if (sleeve === 'micro' && meta) {
+        const effQty =
+          filled > 0
+            ? filled
+            : accepted.order.status === 'accepted' || accepted.order.status === 'new'
+              ? Number(qtyStr)
+              : 0;
+        const effPx = fillPx > 0 ? fillPx : Number(pos.mark_price || meta.entryPrice);
+        if (effQty > 0 && effPx > 0) {
+          const entryPx = meta.entryPrice > 0 ? meta.entryPrice : Number(pos.avg_cost || effPx);
+          const grossPnl = meta.side === 'long' ? (effPx - entryPx) * effQty : (entryPx - effPx) * effQty;
+          const estFee = effPx * effQty * 0.00045 + entryPx * effQty * 0.00045;
+          this.state.microDailyPnlUsd += grossPnl - estFee;
+          const cdMin = reason.includes('stop_loss') ? this.cfg.micro.stopCooldownMinutes : this.cfg.micro.cooldownMinutes;
+          this.state.microCooldowns[posCoin(pos.symbol)] = Date.now() + cdMin * 60_000;
+        }
       }
 
       if (isFullClose || filled >= absQty * 0.98) {
@@ -412,6 +427,28 @@ export class TradingBot {
           prev.lastSignalScore = signalScore;
           prev.entryPrice = prev.entryPrice > 0 ? (prev.entryPrice + fillPx) / 2 : fillPx;
         }
+      } else if (accepted.order.status === 'accepted' || accepted.order.status === 'new') {
+        // predicted.gg fills market orders asynchronously (~250ms delay); pre-record sleeve & v2 sourceReason
+        // so the next 20s reconcile never mislabels this fresh order as a legacy v1 position.
+        if (sleeve === 'micro' && microSignal) {
+          this.state.trackedPositions[symbol] = initMicroPositionMeta(microSignal, estPrice, Date.now(), this.cfg.micro);
+          this.state.microTradesToday += 1;
+        } else if (!isAdd || !this.state.trackedPositions[symbol]) {
+          this.state.trackedPositions[symbol] = initPositionMeta(
+            symbol,
+            coin,
+            side,
+            estPrice,
+            atrPct,
+            Date.now(),
+            this.cfg.risk,
+            signalScore,
+            reason,
+            'core',
+          );
+        } else {
+          this.state.trackedPositions[symbol].lastSignalScore = signalScore;
+        }
       } else if (String(accepted.order.reason ?? '').includes('volume_cap')) {
         this.state.lastSliceTimeBySymbol[symbol] = Date.now() + 20_000;
       }
@@ -432,7 +469,7 @@ export class TradingBot {
         strategy_reason: reason,
       });
       this.store.save(this.state);
-      return filled > 0;
+      return filled > 0 || accepted.order.status === 'accepted' || accepted.order.status === 'new';
     } catch (err) {
       this.state.apiErrorsCount++;
       this.store.log('ERROR', 'open_order_failed', { symbol, sleeve, side: orderSide, qty: qtyStr, error: (err as Error).message });
@@ -510,9 +547,8 @@ export class TradingBot {
       this.state.shockUntilMs = Math.max(this.state.shockUntilMs, now + this.cfg.regime.shockCooldownMinutes * 60_000);
     }
 
-    // 1. One-time legacy v1 migration cleanup: close legacy positions (either >2 core positions or pre-v2 sourceReason)
+    // 1. One-time legacy v1 migration cleanup: only close explicit v1 tags (never fresh reconciled v2 orders)
     const isLegacyV1Reason = (r: string) =>
-      r === 'reconciled_on_startup' ||
       r.includes('xs12h_') ||
       r.includes('cs12h_') ||
       r.includes('rebalance_add');
